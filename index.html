@@ -1689,7 +1689,8 @@ window.Lx={
     const txt=(promptText||(inp?inp.value:'')).trim();
     if(!txt)return;
     if(inp)inp.value='';
-    const chats=Lr.pyq.aiChats[qi]=Lr.pyq.aiChats[qi]||[];
+    const chatKey=`${paper.id || Lr.pyq.pid || 'default'}_${qi}`;
+    const chats=Lr.pyq.aiChats[chatKey]=Lr.pyq.aiChats[chatKey]||[];
     chats.push({role:'user',text:txt});
     Lr.pyq.aiBusy=true;updateAiBoxDOM(qi);
     const qCtx=`Question: ${q.q}
@@ -1933,7 +1934,8 @@ function renderPyqView(){
         <div><div class="eyebrow" style="color:var(--ok)">Paper Completed</div><div class="serif" style="font-size:32px">${ok} / ${qs.length} Correct</div></div></div>
         <button class="btn red" onclick="Lx.startPaper('${paper.id}')">↻ Retry Paper</button></div></div>`;
     }
-    const keys=['A','B','C','D'],chats=pq.aiChats[qi]||[];
+    const chatKey=`${paper.id || pq.pid || 'default'}_${qi}`;
+    const keys=['A','B','C','D'],chats=pq.aiChats[chatKey]||[];
     return `${head('pyq practice',esc(paper.title),back)}
     ${scoreHtml}
     <div class="card pyq-q ${stateCls}">
@@ -2064,7 +2066,137 @@ V.learn=()=>{
   </div>
   ${(t.docs||[]).length?`<div style="margin-top:16px">${t.docs.map(x=>`<a class="btn" style="margin:6px 8px 0 0" target="_blank" href="${x.url}">📄 ${esc(x.name)}</a>`).join('')}</div>`:''}`;
 };
+/* =====================================================================
+   SMART BULK IMPORT & AUTO-ASSIGN ENGINE
+   ===================================================================== */
+let bulkDraft = null;
 
+async function smartAutoParseImport(rawText, useAI = true) {
+  const existingMap = (G.subjects || []).map(s => ({
+    id: s.id,
+    name: s.name,
+    modules: (s.modules || []).map(m => ({ id: m.id, title: m.title }))
+  }));
+
+  if (useAI && (G.aiKey || '').trim()) {
+    const sys = `You are an academic curriculum structurer for RISE Study Planner.
+Existing Subjects & Modules in database:
+${JSON.stringify(existingMap)}
+
+Analyze the user's pasted text and organize it into structured study material.
+Rules:
+1. Match an existing subjectName and moduleTitle if the text clearly belongs to one; otherwise propose clean new names.
+2. Extract Topics, Key Points (with optional attached sticky notes), Topic Sticky Notes, and any MCQs/PYQs present in the text.
+3. Return ONLY valid JSON (no markdown fences) matching this exact schema:
+{
+  "subjectName": "string",
+  "moduleTitle": "string",
+  "moduleDesc": "string",
+  "topics": [
+    {
+      "title": "string",
+      "notes": "string",
+      "points": [
+        { "text": "string", "notes": [{ "title": "string", "text": "string" }] }
+      ],
+      "stickyNotes": [{ "title": "string", "text": "string" }]
+    }
+  ],
+  "pyqTitle": "string",
+  "questions": [
+    { "q": "string", "opts": ["A", "B", "C", "D"], "ans": 0, "exp": "string", "keyNote": "string" }
+  ]
+}`;
+
+    const reply = await askGroq([
+      { role: 'system', content: sys },
+      { role: 'user', content: rawText }
+    ]);
+
+    const cleaned = reply.replace(/^```json\s*|\s*```$/gi, '').trim();
+    const parsed = JSON.parse(cleaned);
+
+    // Auto-match existing Subject & Module IDs
+    const matchedSub = (G.subjects || []).find(s =>
+      s.name.toLowerCase().trim() === (parsed.subjectName || '').toLowerCase().trim()
+    );
+    const matchedMod = matchedSub?.modules?.find(m =>
+      m.title.toLowerCase().trim() === (parsed.moduleTitle || '').toLowerCase().trim()
+    );
+
+    return {
+      sid: matchedSub ? matchedSub.id : '__new__',
+      subjectName: parsed.subjectName || 'Imported Subject',
+      mid: matchedMod ? matchedMod.id : '__new__',
+      moduleTitle: parsed.moduleTitle || 'Module 1',
+      moduleDesc: parsed.moduleDesc || '',
+      topics: (parsed.topics || []).map(t => ({
+        id: uid(),
+        title: t.title || 'Untitled Topic',
+        notes: t.notes || '',
+        docs: [],
+        points: (t.points || []).map(p => ({
+          id: uid(),
+          text: p.text || '',
+          notes: (p.notes || []).map((n, i) => ({
+            id: uid(),
+            title: n.title || '',
+            text: n.text || '',
+            color: NOTE_COLORS[(i + 1) % NOTE_COLORS.length],
+            img: ''
+          }))
+        })),
+        stickyNotes: (t.stickyNotes || []).map((n, i) => ({
+          id: uid(),
+          title: n.title || '',
+          text: n.text || '',
+          color: NOTE_COLORS[i % NOTE_COLORS.length],
+          img: ''
+        }))
+      })),
+      pyqTitle: parsed.pyqTitle || `${parsed.moduleTitle || 'Practice'} PYQ`,
+      questions: (parsed.questions || []).map(q => ({
+        id: uid(),
+        q: q.q || '',
+        opts: (q.opts || ['', '', '', '']).slice(0, 4),
+        ans: Number.isInteger(q.ans) ? q.ans : 0,
+        exp: q.exp || '',
+        keyNote: q.keyNote || ''
+      }))
+    };
+  }
+
+  // Fallback: Offline tag-based parser (@Subject, #Module, ##Topic, *KeyPoint, >Note)
+  let subjectName = 'General Subject', moduleTitle = 'Module 1', curTopic = null;
+  const topics = [];
+  rawText.split('\n').map(l => l.trim()).filter(Boolean).forEach(line => {
+    if (/^@subject\s*:/i.test(line)) subjectName = line.replace(/^@subject\s*:/i, '').trim();
+    else if (/^#module\s*:/i.test(line)) moduleTitle = line.replace(/^#module\s*:/i, '').trim();
+    else if (/^##\s+/.test(line)) {
+      curTopic = { id: uid(), title: line.replace(/^##\s+/, '').trim(), notes: '', points: [], stickyNotes: [], docs: [] };
+      topics.push(curTopic);
+    } else if (/^[-*]\s+/.test(line)) {
+      if (!curTopic) { curTopic = { id: uid(), title: 'Overview', notes: '', points: [], stickyNotes: [], docs: [] }; topics.push(curTopic); }
+      curTopic.points.push({ id: uid(), text: line.replace(/^[-*]\s+/, '').trim(), notes: [] });
+    } else if (/^>\s+/.test(line)) {
+      if (!curTopic) { curTopic = { id: uid(), title: 'Overview', notes: '', points: [], stickyNotes: [], docs: [] }; topics.push(curTopic); }
+      curTopic.stickyNotes.push({ id: uid(), title: 'Note', text: line.replace(/^>\s+/, '').trim(), color: NOTE_COLORS[0], img: '' });
+    }
+  });
+  const mcqs = parseBulkMCQs(rawText);
+  const matchedSub = (G.subjects || []).find(s => s.name.toLowerCase() === subjectName.toLowerCase());
+  const matchedMod = matchedSub?.modules?.find(m => m.title.toLowerCase() === moduleTitle.toLowerCase());
+  return {
+    sid: matchedSub ? matchedSub.id : '__new__',
+    subjectName,
+    mid: matchedMod ? matchedMod.id : '__new__',
+    moduleTitle,
+    moduleDesc: '',
+    topics,
+    pyqTitle: `${moduleTitle} · Imported PYQs`,
+    questions: mcqs
+  };
+}
 /* =====================================================================
    BULK PROMPT-STYLE MCQ PARSER
    ===================================================================== */
@@ -2226,6 +2358,85 @@ window.Ax={
   async upT(inp){const f=inp.files[0];if(!f)return;toast('Uploading…');const u=await upfile(f);if(!u)return;ct().docs.push({name:f.name,url:u});gSave();admR();toast('Uploaded ✓')},
   delD(i){cs().docs.splice(i,1);gSave();admR()},
   delTD(i){ct().docs.splice(i,1);gSave();admR()},
+  /* Bulk Auto-Assign Import */
+  async runBulkImport(useAI = true) {
+    const raw = $('#bulkImportRaw')?.value.trim();
+    if (!raw) return toast('Paste some text or upload a .txt/.md file first');
+    const btn = $('#bulkRunBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Analyzing & Assigning…'; }
+    try {
+      bulkDraft = await smartAutoParseImport(raw, useAI);
+      admR();
+      toast('Content recognized & auto-assigned! Review below ✓');
+    } catch (e) {
+      toast('Parse error: ' + (e.message || 'Check text format'));
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⚡ Auto-Assign with AI'; }
+    }
+  },
+  loadBulkFile(inp) {
+    const f = inp.files[0]; if (!f) return;
+    const r = new FileReader();
+    r.onload = () => { if ($('#bulkImportRaw')) $('#bulkImportRaw').value = r.result; toast('File loaded into box ✓'); };
+    r.readAsText(f);
+  },
+  publishBulkImport() {
+    if (!bulkDraft) return;
+    // 1. Find or create Subject
+    let sub = (G.subjects || []).find(s => s.id === bulkDraft.sid);
+    if (!sub) {
+      sub = {
+        id: uid(),
+        name: bulkDraft.subjectName || 'New Subject',
+        diff: 'Medium',
+        assign: 'all',
+        color: COLORS[(G.subjects || []).length % COLORS.length],
+        exam: { name: '', date: '' },
+        modules: [],
+        docs: []
+      };
+      G.subjects.push(sub);
+    }
+
+    // 2. Find or create Module
+    let mod = (sub.modules || []).find(m => m.id === bulkDraft.mid);
+    if (!mod) {
+      mod = {
+        id: uid(),
+        title: bulkDraft.moduleTitle || 'Module 1',
+        desc: bulkDraft.moduleDesc || '',
+        color: COLORS[(sub.modules.length + 1) % COLORS.length],
+        topics: []
+      };
+      sub.modules.push(mod);
+    }
+
+    // 3. Append Topics, Key Points & Sticky Notes
+    if (bulkDraft.topics?.length) {
+      mod.topics.push(...bulkDraft.topics);
+    }
+
+    // 4. Append PYQ Paper if MCQs were detected
+    if (bulkDraft.questions?.length) {
+      G.pyqs = G.pyqs || [];
+      G.pyqs.push({
+        id: uid(),
+        sid: sub.id,
+        mid: mod.id,
+        title: bulkDraft.pyqTitle || `${mod.title} PYQ`,
+        year: String(new Date().getFullYear()),
+        questions: bulkDraft.questions,
+        pub: true
+      });
+    }
+
+    const tCount = bulkDraft.topics?.length || 0;
+    const qCount = bulkDraft.questions?.length || 0;
+    bulkDraft = null;
+    gSave();
+    admR();
+    toast(`Published ${tCount} topics & ${qCount} PYQs to ${sub.name} → ${mod.title} ✓`);
+  },
   /* PYQ Studio */
   parsePyq(){const raw=$('#pyqRaw')?.value||'';AD.pyqDraft=parseBulkMCQs(raw);admR();toast(`Recognized ${AD.pyqDraft.length} MCQs`)},
   savePyq(){
@@ -2314,10 +2525,125 @@ function renderStudentDetail(email){
     <div class="gp"><b>Tasks (${stu.tasks.filter(t=>t.done).length}/${stu.tasks.length} done)</b>${stu.tasks.slice(0,8).map(t=>`<div class="pt2"><span>${t.done?'✓':'○'}</span><span style="flex:1">${esc(t.title)}</span><span class="chip">${t.prio||'med'}</span></div>`).join('')||'<p class="mu" style="margin-top:8px">No tasks.</p>'}</div>
   </div>`;
 }
+function toNormalText(val) {
+  if (val == null) return '';
+  let s = String(val);
 
+  s = s.replace(/\$\$/g, '').replace(/\$/g, '');
+
+  for (let i = 0; i < 3; i++) {
+    s = s.replace(/\\(?:text|mathrm|mathbf|textbf|textit|operatorname|mbox)\s*\{([^{}]*)\}/g, '$1');
+  }
+
+  const replacements = [
+    [/\\textendash|\\endash|--/g, '–'],
+    [/\\textemdash|\\emdash|---/g, '—'],
+    [/\\mu\b/g, 'µ'],
+    [/\\times\b/g, '×'],
+    [/\\div\b/g, '÷'],
+    [/\\pm\b/g, '±'],
+    [/\\mp\b/g, '∓'],
+    [/\\le\b|\\leq\b/g, '≤'],
+    [/\\ge\b|\\geq\b/g, '≥'],
+    [/\\ne\b|\\neq\b/g, '≠'],
+    [/\\approx\b/g, '≈'],
+    [/\\infty\b/g, '∞'],
+    [/\\deg\b|\^\\circ/g, '°'],
+    [/\\rightarrow\b|\\to\b/g, '→'],
+    [/\\leftarrow\b/g, '←'],
+    [/\\leftrightarrow\b/g, '↔'],
+    [/\\Rightarrow\b/g, '⇒'],
+    [/\\alpha\b/g, 'α'],
+    [/\\beta\b/g, 'β'],
+    [/\\gamma\b/g, 'γ'],
+    [/\\delta\b/g, 'δ'],
+    [/\\Delta\b/g, 'Δ'],
+    [/\\theta\b/g, 'θ'],
+    [/\\lambda\b/g, 'λ'],
+    [/\\pi\b/g, 'π'],
+    [/\\sigma\b/g, 'σ'],
+    [/\\Sigma\b/g, 'Σ'],
+    [/\\omega\b/g, 'ω'],
+    [/\\Omega\b/g, 'Ω'],
+    [/\\cdot\b/g, '·'],
+    [/\\;/g, ' '],
+    [/\\,/g, ' '],
+    [/\\!/g, ''],
+    [/\s{2,}/g, ' ']
+  ];
+
+  for (const [pattern, target] of replacements) {
+    s = s.replace(pattern, target);
+  }
+
+  s = s.replace(/\{([^{}]+)\}/g, '$1');
+
+  return s.trim();
+}
+function normalizeAllSavedData() {
+  const cleanNote = n => {
+    if (!n) return n;
+    if (typeof n.title === 'string') n.title = toNormalText(n.title);
+    if (typeof n.text === 'string') n.text = toNormalText(n.text);
+    return n;
+  };
+
+  (G.subjects || []).forEach(sub => {
+    if (sub.name) sub.name = toNormalText(sub.name);
+    (sub.modules || []).forEach(mod => {
+      if (mod.title) mod.title = toNormalText(mod.title);
+      if (mod.desc) mod.desc = toNormalText(mod.desc);
+      (mod.topics || []).forEach(top => {
+        if (top.title) top.title = toNormalText(top.title);
+        if (top.notes) top.notes = toNormalText(top.notes);
+        (top.stickyNotes || []).forEach(cleanNote);
+        (top.points || []).forEach(pt => {
+          if (pt.text) pt.text = toNormalText(pt.text);
+          (pt.notes || []).forEach(cleanNote);
+        });
+      });
+    });
+  });
+
+  (G.pyqs || []).forEach(paper => {
+    if (paper.title) paper.title = toNormalText(paper.title);
+    (paper.questions || []).forEach(item => {
+      if (item.q) item.q = toNormalText(item.q);
+      if (Array.isArray(item.opts)) item.opts = item.opts.map(o => toNormalText(o));
+      if (item.exp) item.exp = toNormalText(item.exp);
+      if (item.keyNote) item.keyNote = toNormalText(item.keyNote);
+    });
+  });
+
+  if (typeof bulkDraft !== 'undefined' && bulkDraft) {
+    bulkDraft.subjectName = toNormalText(bulkDraft.subjectName);
+    bulkDraft.moduleTitle = toNormalText(bulkDraft.moduleTitle);
+    bulkDraft.pyqTitle = toNormalText(bulkDraft.pyqTitle);
+    (bulkDraft.topics || []).forEach(t => {
+      t.title = toNormalText(t.title);
+      t.notes = toNormalText(t.notes);
+      (t.points || []).forEach(p => {
+        p.text = toNormalText(p.text);
+        (p.notes || []).forEach(cleanNote);
+      });
+      (t.stickyNotes || []).forEach(cleanNote);
+    });
+    (bulkDraft.questions || []).forEach(q => {
+      q.q = toNormalText(q.q);
+      if (Array.isArray(q.opts)) q.opts = q.opts.map(o => toNormalText(o));
+      q.exp = toNormalText(q.exp);
+      q.keyNote = toNormalText(q.keyNote);
+    });
+  }
+
+  if (typeof gSave === 'function') gSave();
+  if (typeof admR === 'function') admR();
+  if (typeof toast === 'function') toast('Converted all text & questions to normal text ✓');
+}
 function admR(){
   const o=$('#adm'),tabs=[
     ['dash','Dashboard','home'],
+    ['bulk','Bulk Import','spark'],
     ['content','Content Studio','list'],
     ['pyq','PYQ Studio','spark'],
     ['exams','Exams','flag'],
@@ -2352,7 +2678,68 @@ function admR(){
       </div>
     </div>`;
   }
+  if (AD.tab === 'bulk') {
+    const subs = G.subjects || [];
+    const selSub = subs.find(s => s.id === bulkDraft?.sid);
+    body = `<div class="g2">
+      <div class="gp">
+        <b>Smart Bulk Import (Auto-Assign by Text)</b>
+        <p class="mu" style="font-size:12px;margin:6px 0 12px">
+          Paste raw lecture notes, syllabus outlines, or mixed notes + MCQs. AI automatically detects the <b>Subject → Module → Topics → Key Points → Sticky Notes → PYQs</b> and maps them to existing subjects or creates new ones.
+        </p>
+        <label>Upload .txt / .md file (optional)</label>
+        <input type="file" accept=".txt,.md,.csv" onchange="Ax.loadBulkFile(this)">
+        <label>Paste Raw Study Text / Notes / Questions</label>
+        <textarea id="bulkImportRaw" style="min-height:240px;font-family:monospace;font-size:12px" placeholder="Example:&#10;Subject: Operating Systems&#10;Module: CPU Scheduling&#10;&#10;Topic: Round Robin Scheduling&#10;- Preemptive algorithm designed for time-sharing systems&#10;- Uses a fixed time quantum (q)&#10;Note: If q is very large, RR degenerates into FCFS.&#10;&#10;1. Which scheduling algorithm is best for time-sharing systems?&#10;A) FCFS&#10;B) SJF&#10;*C) Round Robin&#10;D) Priority&#10;Exp: Time quantum ensures fair CPU sharing among interactive users."></textarea>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button class="btn red" id="bulkRunBtn" onclick="Ax.runBulkImport(true)">⚡ Auto-Assign with AI</button>
+          <button class="btn" onclick="Ax.runBulkImport(false)">Parse Offline (Tags)</button>
+        </div>
+      </div>
 
+      <div class="gp">
+        <b>Auto-Assignment Preview</b>
+        ${bulkDraft ? `
+          <div style="margin-top:12px">
+            <label>Assigned Subject</label>
+            <select onchange="bulkDraft.sid=this.value;if(this.value!=='__new__')bulkDraft.subjectName=G.subjects.find(x=>x.id===this.value)?.name||'';admR()">
+              <option value="__new__" ${bulkDraft.sid==='__new__'?'selected':''}>＋ Create New: "${esc(bulkDraft.subjectName)}"</option>
+              ${subs.map(s => `<option value="${s.id}" ${bulkDraft.sid===s.id?'selected':''}>Existing: ${esc(s.name)}</option>`).join('')}
+            </select>
+            ${bulkDraft.sid==='__new__' ? `<input value="${esc(bulkDraft.subjectName)}" oninput="bulkDraft.subjectName=this.value" placeholder="New Subject Name">` : ''}
+
+            <label>Assigned Module</label>
+            <select onchange="bulkDraft.mid=this.value;if(this.value!=='__new__')bulkDraft.moduleTitle=selSub?.modules?.find(x=>x.id===this.value)?.title||'';admR()">
+              <option value="__new__" ${bulkDraft.mid==='__new__'?'selected':''}>＋ Create New: "${esc(bulkDraft.moduleTitle)}"</option>
+              ${(selSub?.modules || []).map(m => `<option value="${m.id}" ${bulkDraft.mid===m.id?'selected':''}>Existing: ${esc(m.title)}</option>`).join('')}
+            </select>
+            ${bulkDraft.mid==='__new__' ? `<input value="${esc(bulkDraft.moduleTitle)}" oninput="bulkDraft.moduleTitle=this.value" placeholder="New Module Title">` : ''}
+
+            <div class="row" style="gap:8px;margin:10px 0">
+              <span class="chip ok">${bulkDraft.topics.length} Topics</span>
+              <span class="chip">${bulkDraft.topics.reduce((a,t)=>a+t.points.length,0)} Key Points</span>
+              <span class="chip red">${bulkDraft.questions.length} PYQ MCQs</span>
+            </div>
+
+            <div style="max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:10px;margin-bottom:12px">
+              ${bulkDraft.topics.map((t, i) => `
+                <div class="pt2" style="flex-direction:column;gap:4px">
+                  <b>${i+1}. ${esc(t.title)}</b>
+                  <small class="mu">${t.points.length} key points · ${t.stickyNotes.length} sticky notes</small>
+                </div>
+              `).join('')}
+              ${bulkDraft.questions.length ? `<div class="pt2"><b>📝 PYQ Paper:</b> <span>${esc(bulkDraft.pyqTitle)} (${bulkDraft.questions.length} questions)</span></div>` : ''}
+            </div>
+
+            <div class="row" style="gap:8px">
+              <button class="btn bone" onclick="Ax.publishBulkImport()">Confirm &amp; Publish All ✓</button>
+              <button class="btn ghost" onclick="bulkDraft=null;admR()">Discard</button>
+            </div>
+          </div>
+        ` : `<p class="mu" style="margin-top:12px">Paste your content on the left and click <b>Auto-Assign with AI</b>. RISE will automatically match existing subjects/modules or create new ones before publishing.</p>`}
+      </div>
+    </div>`;
+  }
   if(AD.tab==='content'){
     const s=cs(),m=cm(),t=ct();
     if(!s){
@@ -2508,6 +2895,7 @@ function admR(){
   }
 
   const tabTitle=tabs.find(([k])=>k===AD.tab)?.[1]||'Admin Studio';
+  const normBtn = `<button class="btn" onclick="normalizeAllSavedData()">Normal Text</button>`;
   o.innerHTML=`<aside id="admSide">
     <div class="logo2">Rise<small>ADMIN PORTAL</small></div>
     <div id="admnav">${tabs.map(([k,l,ic])=>`<button class="nav ${AD.tab===k?'on':''}" onclick="Ax.tab('${k}')">${I(ic)}<span class="lbl">${esc(l)}</span></button>`).join('')}</div>
@@ -2517,7 +2905,7 @@ function admR(){
     </div>
   </aside>
   <main id="admMain">
-    <div class="vh" style="margin-bottom:22px"><div><div class="eyebrow">admin portal</div><h1>${esc(tabTitle)}</h1></div></div>
+    <div class="vh" style="margin-bottom:22px"><div><div class="eyebrow">admin portal</div><h1>${esc(tabTitle)}</h1>${normBtn}</div></div>
     ${body}
   </main>`;
   $$('#admMain .gp,#admMain .card,#admMain .gbox,#admMain .mbox').forEach((c,i)=>{c.classList.add('pop');c.style.setProperty('--i',Math.min(i,8))});
@@ -2610,7 +2998,11 @@ function page(title,eyebrow,html,back){q('#pg')?.remove();const p=document.creat
  document.body.appendChild(p);q('#pgBack').onclick=back||hub;return p}
 function closeAll(){q('#pg')?.remove();q('#hubPg')?.remove()}
 function hub(){closeAll();const a=q('#adm');a&&a.classList.add('hide');
- const T=[['👥','Learners','Edit details, reset passwords',learners],['📝','PYQ Studio','By module · publish',pyq],['🎵','Sound & Background','Music + wallpaper for everyone',look],['🎨','Themes','Pick the site theme',themes],['📊','Learner Activity','Live monitoring',()=>{closeAll();q('#dkAct').click()}],['🎯','Main Exam','Countdown for all',()=>{q('#dkExam').click()}],['📚','Content Studio','Subjects, modules, topics',()=>classic('content')],['⚙️','Site & Account','Builder, AI key, admin login',()=>classic('acct')]];
+ const T=[['👥','Learners','Edit details, reset passwords',learners],['📝','PYQ Studio','By module · publish',pyq],['🎵','Sound & Background','Music + wallpaper for everyone',look],['🎨','Themes','Pick the site theme',themes],['📊','Learner Activity','Live monitoring',()=>{closeAll();q('#dkAct').click()}],['🎯','Main Exam','Countdown for all',()=>{q('#dkExam').click()}],['📚','Content Studio','Subjects, modules, topics',()=>classic('content')],['⚙️','Site & Account','Builder, AI key, admin login',()=>classic('acct')]const T=[
+  ['⚡','Bulk Auto-Import','Paste text → auto-assign modules & PYQs',()=>classic('bulk')],
+  ['👥','Learners','Edit details, reset passwords',learners],
+  // ...existing tiles
+];];
  const p=page('Admin Hub','Control centre',`<div class="tiles">${T.map((t,i)=>`<button class="tile" style="--i:${i}" data-i="${i}"><b>${t[0]}</b><span>${t[1]}</span><small>${t[2]}</small></button>`).join('')}</div><div class="row" style="margin-top:20px"><button class="btn ghost" id="hubOut">Leave admin</button></div>`,()=>{closeAll()});
  p.querySelectorAll('.tile').forEach(b=>b.onclick=()=>T[b.dataset.i][3]());q('#hubOut').onclick=closeAll;p.id='pg'}
 function classic(tab){window.classic(tab)}
