@@ -1458,11 +1458,24 @@ function applyLook(){
   Object.entries(th.vars).forEach(([k,v])=>root.style.setProperty('--'+k,v));
   root.style.setProperty('--line',th.id==='ivory'?'rgba(20,18,14,.14)':'rgba(205,222,230,.12)');
   let my={};try{my=(S&&S.settings)||{}}catch(e){}const BG=my.myBg||G.bg,SONG=my.mySong||G.song;
-  if(BG){
-    document.body.style.backgroundImage=`linear-gradient(color-mix(in srgb,var(--bg) 82%,transparent),color-mix(in srgb,var(--bg) 82%,transparent)),url("${BG}")`;
-    document.body.style.backgroundSize='cover';document.body.style.backgroundPosition='center';
-  }else{
-    document.body.style.backgroundImage='';
+  const authEl = $('#auth'), heroEl = $('.hero');
+  if (BG) {
+    const bgCss = `linear-gradient(color-mix(in srgb,var(--bg) 72%,transparent),color-mix(in srgb,var(--bg) 72%,transparent)),url("${BG}")`;
+    document.body.style.backgroundImage = bgCss;
+    document.body.style.backgroundSize = 'cover';
+    document.body.style.backgroundPosition = 'center';
+    if (authEl) {
+      authEl.style.backgroundImage = bgCss;
+      authEl.style.backgroundSize = 'cover';
+      authEl.style.backgroundPosition = 'center';
+    }
+    if (heroEl) {
+      heroEl.style.background = 'transparent';
+    }
+  } else {
+    document.body.style.backgroundImage = '';
+    if (authEl) authEl.style.backgroundImage = '';
+    if (heroEl) heroEl.style.background = '';
   }
   let st=$('#gcss');if(!st){st=document.createElement('style');st.id='gcss';document.head.appendChild(st)}
   st.textContent=G.css||'';
